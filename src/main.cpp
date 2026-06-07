@@ -1,5 +1,12 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include "mbedtls/aes.h"
+#include <base64.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <HTTPClient.h> // 用于 HTTPS
+#include "mbedtls/md.h" // 👈 引入 mbedtls 的消息摘要模块（用于 SHA256）
 // #include <Update.h>
 // #include <BluetoothSerial.h>
 
@@ -11,9 +18,20 @@
 #define USBIP_PORT      3240  // USBIP 行业标准端口
 #define LED_PIN         2     // D2 对应 GPIO2
 
+// MQTT Broker 配置 (这里可以用腾讯云、阿里云，或者本地搭建的 EMQX / Mosquitto)
+#define MQTT_SERVER       "broker.hivemq.com" // 免费测试公共服务器
+#define MQTT_PORT         1883
+#define MQTT_CLIENT_ID    "ESP32_Gateway_001"
+// MQTT Topic 定义
+#define TOPIC_STATUS      "gateway/001/status"  // 上报网关状态
+#define TOPIC_CAN_TX      "gateway/001/can/tx"  // 接收远程下发的 CAN 控制指令
+#define TOPIC_485_TX      "gateway/001/485/tx"  // 接收远程下发的 485 控制指令
+
 // ==================== [2. 全局网络实例] ====================
 WiFiServer tcpDapServer(USBIP_PORT);
 WiFiClient dapClient;
+PubSubClient mqttClient(dapClient);
+long lastMsgTime = 0;
 
 // ==================== [3. 极速 SWD 底层电平操作] ====================
 // 使用內联函数进行极致优化，减少函数调用开销
@@ -90,6 +108,74 @@ void handleDAPCommand(uint8_t* request, size_t req_len, uint8_t* response, size_
     }
 }
 
+// ==================== [3. MQTT 消息下发回调（接收命令）] ====================
+void mqttCallback(char* topic, uint8_t* payload, unsigned int length) {
+    Serial.printf("[MQTT RX] 收到主题消息 [%s]\n", topic);
+
+    // 解析收到的 JSON 指令
+    JsonDocument doc;
+    DeserializationError error = deserializeJson(doc, payload, length);
+    if (error) {
+        Serial.print("JSON 解析失败: ");
+        Serial.println(error.c_str());
+        return;
+    }
+
+    String topicStr = String(topic);
+
+    // 1. 远程控制发送 CAN 报文
+    if (topicStr == TOPIC_CAN_TX) {
+        // 期望格式: {"id": 640, "data": [1, 2, 3, 4, 5, 6, 7, 8]}
+        uint32_t id = doc["id"];
+        JsonArray dataArray = doc["data"];
+        uint8_t canData[8] = {0};
+        uint8_t len = min((size_t)8, dataArray.size());
+        
+        for (int i = 0; i < len; i++) {
+            canData[i] = dataArray[i];
+        }
+        //sendCANMsg(id, canData, len);
+        Serial.printf("[MQTT -> CAN] 成功转发至 CAN 总线，ID: 0x%03X\n", id);
+    } 
+    // 2. 远程控制发送 RS-485 报文
+    else if (topicStr == TOPIC_485_TX) {
+        // 期望格式: {"data": [1, 3, 0, 0, 0, 2, 196, 11]} (Modbus 数组)
+        JsonArray dataArray = doc["data"];
+        size_t len = dataArray.size();
+        uint8_t* rs485Data = new uint8_t[len];
+        
+        for (size_t i = 0; i < len; i++) {
+            rs485Data[i] = dataArray[i];
+        }
+        //send485Msg(rs485Data, len);
+        delete[] rs485Data; // 释放内存
+        Serial.println("[MQTT -> 485] 成功转发至 RS-485 总线.");
+    }
+}
+
+// ==================== [4. MQTT 断线自愈重连机制] ====================
+void reconnectMQTT() {
+    // 只要没连上，且 Wi-Fi 正常，就非阻塞式尝试重连
+    while (!mqttClient.connected()) {
+        Serial.print("[MQTT] 正在尝试连接至 Broker... ");
+        
+        // 尝试连接
+        if (mqttClient.connect(MQTT_CLIENT_ID)) {
+            Serial.println("连接成功！");
+            
+            // 连上后，必须重新订阅接收下发指令的主题
+            mqttClient.subscribe(TOPIC_CAN_TX);
+            mqttClient.subscribe(TOPIC_485_TX);
+            
+            // 发布上线通知
+            mqttClient.publish(TOPIC_STATUS, "{\"status\":\"online\",\"device\":\"ESP32_Gateway\"}");
+        } else {
+            Serial.printf("失败, rc=%d. 5秒后重试...\n", mqttClient.state());
+            delay(5000); 
+        }
+    }
+}
+
 // put function declarations here:
 void ledFash(int);
 
@@ -122,6 +208,12 @@ void setup() {
   tcpDapServer.begin();
   Serial.println("[System] 3240 调试端口已开启，等待电脑客户端挂载...");
 
+  // 配置 MQTT 服务器及回调函数
+  // mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
+  // mqttClient.setCallback(mqttCallback);
+  // 调大 MQTT 底层缓冲区以支持大 JSON 或者是小型透传数据（默认只有256字节）
+  // mqttClient.setBufferSize(1024);
+    
   // OTA 无线升级的初始设置
   //ArduinoOTA.setHostname("my-esp32-ota");   // 设置设备网络名称
   //ArduinoOTA.begin();
@@ -156,30 +248,31 @@ void loop() {
           }
       }
   }
-}
 
-// void loop() {
-//   ArduinoOTA.handle(); // 必须放在 loop 中，以监听可能的OTA升级请求
-//   if (WiFi.status() == WL_CONNECTED) {
-//     HTTPClient http;
-//     // 这里以一个公开的API为例，建议替换成你自己的API地址
-//     http.begin("http://httpbin.org/ip");
-//     int httpCode = http.GET();
-//     if (httpCode > 0) {
-//       if (httpCode == HTTP_CODE_OK) {
-//         String payload = http.getString();
-//         Serial.println("请求到的数据是: " + payload);
-//       }
-//     } else {
-//       Serial.printf("HTTP请求出错，错误码: %s\n", http.errorToString(httpCode).c_str());
-//     }
-//     http.end();
-//   } else {
-//     Serial.println("Wi-Fi未连接");
-//   }
-//   Serial.println("等待10秒后发起下一次请求...");
-//   delay(10000);
-// }
+  // 1. 确保 MQTT 在线
+    // if (!mqttClient.connected()) {
+    //     reconnectMQTT();
+    // }
+    // mqttClient.loop(); // 保持 MQTT 底层心跳与内部队列处理（关键！）
+
+    // 2. 定时上报本地总线抓包数据（示例：每 2 秒上报一次状态心跳）
+    // long now = millis();
+    // if (now - lastMsgTime > 2000) {
+    //     lastMsgTime = now;
+
+    //     // 创建一个 JSON 状态包
+    //     JsonDocument doc;
+    //     doc["uptime"] = millis() / 1000;
+    //     doc["heap"] = ESP.getFreeHeap();       // 当前剩余内存
+    //     doc["wifi_rssi"] = WiFi.RSSI();         // 信号强度
+        
+    //     char jsonBuffer[256];
+    //     serializeJson(doc, jsonBuffer);
+        
+    //     // 隔空推送到云端主题
+    //     mqttClient.publish(TOPIC_STATUS, jsonBuffer);
+    // }
+}
 
 void ledFash(int x) {
   digitalWrite(LED_PIN, HIGH);   // 点亮 LED
